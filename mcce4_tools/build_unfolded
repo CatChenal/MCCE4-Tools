@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Build an idealized extended protein with Biopython (pip install biopython).
+
+Examples:
+    python build_unfolded.py --seq "MKWVTFISLLFLFSSAYS" -o unfolded.pdb
+    python build_unfolded.py --pdb folded.pdb -o unfolded.pdb
+    python build_unfolded.py --pdb complex.pdb --chain B -o unfolded_B.pdb
+
+Backbone angles: phi=-120, psi=140, omega=180 degrees; proline phi=-75.
+Includes side-chain heavy atoms and terminal OXT, without hydrogens, disulfide
+constraints, ligands, or minimization. This is one extended conformation,
+not an equilibrated unfolded ensemble. Side chains use Biopython defaults.
+
+PDB input uses observed residues from the first model, preserving chain and
+residue IDs. Missing residues are not reconstructed: use --seq for a complete
+sequence. Numbering gaps are joined into one continuous peptide. Multiple
+protein chains require explicit --chain selection. MSE is rebuilt as MET;
+other nonstandard amino acids are rejected. Waters and ligands are omitted.
+"""
+
+import argparse
+from io import StringIO
+from pathlib import Path
+import sys
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--pdb", type=Path, help="Input protein PDB")
+    source.add_argument("--seq", help="One-letter sequence; whitespace is ignored")
+    parser.add_argument("-o", "--output", type=Path,
+                        help="Default: <input_stem>_unfolded.pdb beside input, or unfolded.pdb")
+    parser.add_argument("--chain", help="Protein chain to extract from PDB (quote a blank chain as ' ')")
+    parser.add_argument("--force", action="store_true", help="Overwrite an existing output")
+    args = parser.parse_args()
+    if args.chain is not None and args.pdb is None:
+        parser.error("--chain requires --pdb")
+    return parser, args
+
+
+def validate_sequence(sequence):
+    sequence = "".join(sequence.split()).upper()
+    if not sequence:
+        raise ValueError("Sequence is empty")
+    invalid = sorted(set(sequence) - set("ACDEFGHIKLMNPQRSTVWY"))
+    if invalid:
+        raise ValueError("Unsupported sequence characters: " + ", ".join(repr(c) for c in invalid))
+    if len(sequence) > 9999:
+        raise ValueError("Sequence exceeds the PDB limit of 9999 residues")
+    return sequence
+
+
+def extract_sequence(path, selected_chain):
+    from Bio.Data.PDBData import protein_letters_3to1
+    from Bio.PDB import PDBParser
+    from Bio.PDB.Polypeptide import is_aa
+
+    structure = PDBParser(QUIET=True).get_structure("input", str(path))
+    model = next(structure.get_models(), None)
+    if model is None:
+        raise ValueError("PDB contains no models")
+    candidates = {}
+    for chain in model:
+        residues = [r for r in chain if r.id[0] == " " or is_aa(r, standard=False)]
+        if residues:
+            candidates[chain.id] = residues
+    if selected_chain is None:
+        if len(candidates) != 1:
+            raise ValueError(
+                "Expected one protein chain; found "
+                + (", ".join(repr(c) for c in candidates) or "none")
+                + ". Select a chain with --chain."
+            )
+        selected_chain = next(iter(candidates))
+    if selected_chain not in candidates:
+        raise ValueError(f"No protein residues found in chain {selected_chain!r}")
+    residues = candidates[selected_chain]
+    letters = []
+    ids = []
+    for residue in residues:
+        name = residue.resname.strip().upper()
+        if name == "MSE":
+            print(f"Note: rebuilding MSE {residue.id[1]} as MET", file=sys.stderr)
+            name = "MET"
+        if name not in protein_letters_3to1:
+            raise ValueError(f"Unsupported residue {name} at {selected_chain}:{residue.id[1]}")
+        letters.append(protein_letters_3to1[name])
+        ids.append((" ", residue.id[1], residue.id[2]))
+    if any(b[1] != a[1] + 1 or a[2] != " " or b[2] != " "
+           for a, b in zip(ids, ids[1:])):
+        print("Note: residue numbering has gaps/insertion codes; observed residues "
+              "will be joined without filling missing sequence.", file=sys.stderr)
+    return validate_sequence("".join(letters)), selected_chain, ids
+
+
+def build_structure(sequence, chain_id="A", residue_ids=None):
+    import numpy as np
+    from Bio.PDB.PICIO import read_PIC_seq
+    from Bio.Seq import Seq
+    from Bio.SeqRecord import SeqRecord
+
+    structure = read_PIC_seq(SeqRecord(Seq(sequence), id="UNFL"), chain=chain_id)
+    if structure is None:
+        raise ValueError("Biopython could not initialize the structure")
+    chain = structure[0][chain_id]
+    for residue in chain:
+        internal = residue.internal_coord
+        internal.set_angle("phi", -75.0 if residue.resname == "PRO" else -120.0)
+        internal.set_angle("psi", 140.0)
+        internal.set_angle("omg", 180.0)
+    structure.internal_to_atom_coordinates()
+    atoms = list(structure.get_atoms())
+    coords = np.array([a.coord for a in atoms])
+    if not np.isfinite(coords).all():
+        raise ValueError("Coordinate generation produced nonfinite coordinates")
+    # Center the bounding box so long extended chains fit PDB coordinate fields.
+    center = (coords.min(axis=0) + coords.max(axis=0)) / 2
+    coords -= center
+    if coords.min() <= -999.9995 or coords.max() >= 9999.9995:
+        raise ValueError("Extended chain exceeds PDB coordinate field limits")
+    for atom, coord in zip(atoms, coords):
+        atom.set_coord(coord.copy())
+        atom.set_bfactor(0.0)
+        atom.set_occupancy(1.0)
+    if residue_ids is not None:
+        residues = list(chain)
+        # Detach first to avoid collisions when assigning original residue IDs.
+        for residue in residues:
+            chain.detach_child(residue.id)
+        for residue, residue_id in zip(residues, residue_ids):
+            residue.id = residue_id
+            chain.add(residue)
+    return structure
+
+
+def main():
+    parser, args = parse_args()
+    try:
+        from Bio.PDB import PDBIO
+        from Bio.PDB.PDBExceptions import PDBException
+        from Bio.PDB.PICIO import read_PIC_seq  # Check the required Biopython API.
+    except ImportError:
+        parser.error("Biopython with PICIO support is required: python -m pip install --upgrade biopython")
+    output = args.output or (args.pdb.with_name(args.pdb.stem + "_unfolded.pdb")
+                             if args.pdb else Path("unfolded.pdb"))
+    try:
+        if args.pdb and args.pdb.resolve() == output.resolve():
+            raise ValueError("Output must differ from the input PDB")
+        if output.exists() and not args.force:
+            raise ValueError(f"Output exists: {output}; use --force to overwrite")
+        if args.pdb:
+            sequence, chain_id, ids = extract_sequence(args.pdb, args.chain)
+        else:
+            sequence, chain_id, ids = validate_sequence(args.seq), "A", None
+        structure = build_structure(sequence, chain_id, ids)
+        writer = PDBIO()
+        writer.set_structure(structure)
+        buffer = StringIO()
+        writer.save(buffer)
+        remarks = (
+            "REMARK 250 IDEALIZED EXTENDED CHAIN; NO ENERGY MINIMIZATION\n"
+            "REMARK 250 PHI -120 (PRO -75), PSI 140, OMEGA 180 DEGREES\n"
+            "REMARK 250 HEAVY ATOMS ONLY; DEFAULT SIDE-CHAIN GEOMETRY\n"
+        )
+        with output.open("w" if args.force else "x") as handle:
+            handle.write(remarks + buffer.getvalue())
+    except (OSError, ValueError, PDBException) as exc:
+        parser.error(str(exc))
+    print(f"Wrote {output}: {len(sequence)} residues, chain {chain_id!r}, "
+          f"{len(list(structure.get_atoms()))} heavy atoms")
+
+
+if __name__ == "__main__":
+    main()
