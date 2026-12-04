@@ -1,17 +1,31 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 import argparse
+from collections import Counter, defaultdict
 import csv
+from functools import partial
 import math
 import multiprocessing
-import os
+from pathlib import Path
 import re
 import subprocess
 import sys
-from collections import Counter, defaultdict
-from functools import partial
-from pathlib import Path
+from typing import Any, Tuple
+
+import pandas as pd
 import networkx as nx
+
+
+GROTTHUSS_RESIDUES = {'ASP', 'GLU', 'SER', 'THR', 'CYS', 'TYR', 'HIS', 'LYS',
+                      'HOH', 'WAT'}
+STANDARD_AMINO_ACIDS = {'ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY',
+                        'HIS', 'ILE', 'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER',
+                        'THR', 'TRP', 'TYR', 'VAL'}
+
+RE_PAIRS = re.compile(r'\(([^,]+),([^)]+)\)')
+RE_CONFORMER_NUM = re.compile(r'_\d+')
+RE_RESIDUE_CORE = re.compile(r'([A-Z]{3}).*?([A-Z]\d{4})')
+
 
 DEFAULT_RESI_LIST = 'resi_list.txt'
 DEFAULT_RESI_START_STOP = 'resi_list_start-stop.txt'
@@ -43,113 +57,116 @@ full conformer IDs instead.
 Each flag reads the default file named below when given no path of its own;
 any other path may be passed instead, the name carries no meaning.
 
--resi_start_stop    default {DEFAULT_RESI_START_STOP}. Two whitespace-
-                    separated columns, ENTRY header optional. Paths are
-                    traced from any ENTRY to any EXIT residue.
+-resi_start_stop    default {DEFAULT_RESI_START_STOP}. Two space-separated
+                    columns, ENTRY header optional. Paths are
+                    traced from any ENTRY to any EXIT residue:
 
                         ENTRY     EXIT
                         THRP1155  GLUP1158
                         ASNP0335  GLUP0333
 
 -resi_list          default {DEFAULT_RESI_LIST}. One residue per line, with
-                    # comments and blank lines ignored. Paths must contain
-                    all of them, or any one with --any.
+                    # comments and blank lines ignored. H-bond paths must
+                    contain all of them, or any one with --any.
 
                         THRP1155
                         GLUP1158
 """
 
-parser = argparse.ArgumentParser(
-    formatter_class=argparse.RawDescriptionHelpFormatter,
-    description=DESCRIPTION_HELP,
-    epilog=RESIDUE_FORMAT_HELP)
-parser.add_argument('input_csv', metavar='input.csv',
-                    help='Raw hb_states (state_id,averE,count,occ) or aggregated '
-                         '(state_normalized,hb_count,count,occ) CSV. This is '
-                         'hb_states_<pH><Eh>.csv, not hb_states_pairs_<pH><Eh>.csv')
-parser.add_argument('-resi_list', metavar='FILE',
-                    nargs='?', const=DEFAULT_RESI_LIST,
-                    help='Residues of interest, one per line (format below). Reports '
-                         'paths containing all of them, or any one with --any. FILE '
-                         'is optional: give your own path, or omit it to use the '
-                         f'default {DEFAULT_RESI_LIST}')
-parser.add_argument('-resi_start_stop', metavar='FILE',
-                    nargs='?', const=DEFAULT_RESI_START_STOP,
-                    help='ENTRY/EXIT residue columns (format below). Finds paths from '
-                         'any entry residue to any exit residue. FILE is optional: '
-                         'give your own path, or omit it to use the default '
-                         f'{DEFAULT_RESI_START_STOP}')
-parser.add_argument('-net_length', nargs=2, default=['4', '10'],
-                    metavar=('MIN', 'MAX'),
-                    help='Minimum and maximum network path length in nodes '
-                    '(default: 4 10). Set MAX to N for unlimited.')
-parser.add_argument('-topnets', type=int, default=10, metavar='N',
-                    help='Number of top networks to display (default: 10)')
-parser.add_argument('--include_bk', action='store_true',
-                    help='Deprecated alias for --backbone-mode include_all')
-parser.add_argument('--backbone-mode',
-                    choices=('exclude_bk_bk', 'exclude_all', 'include_all'),
-                    default='exclude_bk_bk',
-                    help='Backbone filtering (default: exclude_bk_bk)')
-parser.add_argument('--start', metavar='RESIDUE',
-                    help='Optional directed-path start residue')
-parser.add_argument('--end', metavar='RESIDUE',
-                    help='Optional directed-path end residue')
-parser.add_argument('--unrestricted', action='store_true',
-                    help='Find directed source-to-sink paths without endpoint filters')
-parser.add_argument('--no-pymol', action='store_true',
-                    help='Do not generate PyMOL scripts or sessions')
-parser.add_argument('--grotthuss-only', '--grotthus', action='store_true',
-                    dest='grotthuss_only',
-                    help='Keep only short-list Grotthuss residues '
-                         '(ASP,GLU,SER,THR,CYS,TYR,HIS,LYS), water, and all '
-                         'nonstandard ligands/cofactors; default: off')
-parser.add_argument('--confs', action='store_true',
-                    help='Build networks at the conformer level instead of residue level '
-                         '(only effective with raw MCCE hb_states input)')
-parser.add_argument('--any', action='store_true',
-                    help='With -resi_list, keep paths containing at least one '
-                         'listed residue instead of requiring all of them')
-parser.add_argument('-cpus', type=int, default=4,
-                    metavar='N',
-                    help='Number of parallel worker processes (default: 4)')
-parser.add_argument('-A', type=float, default=1e13,
-                    help='Arrhenius pre-exponential factor in /sec (default: 1e13)')
-args = parser.parse_args()
+def cli_parser() -> argparse.ArgumentParser:
 
-if not (args.resi_list or args.resi_start_stop or args.start or args.end or args.unrestricted):
-    parser.error('select -resi_list, -resi_start_stop, --start/--end, or --unrestricted')
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=DESCRIPTION_HELP,
+        epilog=RESIDUE_FORMAT_HELP)
 
-for flag, path in (('-resi_list', args.resi_list),
-                   ('-resi_start_stop', args.resi_start_stop)):
-    if path and not os.path.isfile(path):
-        parser.error(f'{flag}: residue file not found: {path}')
-
-args.net_length[0] = int(args.net_length[0])
-args.net_length[1] = None if args.net_length[1].upper() == 'N' else int(args.net_length[1])
-
-RE_PAIRS = re.compile(r'\(([^,]+),([^)]+)\)')
-RE_CONFORMER_NUM = re.compile(r'_\d+')
-RE_RESIDUE_CORE = re.compile(r'([A-Z]{3}).*?([A-Z]\d{4})')
-GROTTHUSS_RESIDUES = {'ASP', 'GLU', 'SER', 'THR', 'CYS', 'TYR', 'HIS', 'LYS',
-                      'HOH', 'WAT'}
-STANDARD_AMINO_ACIDS = {'ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY',
-                        'HIS', 'ILE', 'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER',
-                        'THR', 'TRP', 'TYR', 'VAL'}
+    parser.add_argument('input_csv', metavar='input.csv',
+                        help='Raw hb_states (state_id,averE,count,occ) or aggregated '
+                            '(state_normalized,hb_count,count,occ) CSV. This is '
+                            'hb_states_<pH><Eh>.csv, not hb_states_pairs_<pH><Eh>.csv')
+    parser.add_argument('-resi_list', metavar='FILE',
+                        nargs='?', const=DEFAULT_RESI_LIST,
+                        help='Residues of interest, one per line (format below). Reports '
+                            'paths containing all of them, or any one with --any. FILE '
+                            'is optional: give your own path, or omit it to use the '
+                            f'default {DEFAULT_RESI_LIST}')
+    parser.add_argument('-resi_start_stop', metavar='FILE',
+                        nargs='?', const=DEFAULT_RESI_START_STOP,
+                        help='ENTRY/EXIT residue columns (format below). Finds paths from '
+                            'any entry residue to any exit residue. FILE is optional: '
+                            'give your own path, or omit it to use the default '
+                            f'{DEFAULT_RESI_START_STOP}')
+    parser.add_argument('-net_length', nargs=2, default=['4', '10'],
+                        metavar=('MIN', 'MAX'),
+                        help='Minimum and maximum network path length in nodes '
+                        '(default: 4 10). Set MAX to N for unlimited.')
+    parser.add_argument('-topnets', type=int, default=10, metavar='N',
+                        help='Number of top networks to display (default: 10)')
+    parser.add_argument('--include_bk', action='store_true',
+                        help='Deprecated alias for --backbone-mode include_all')
+    parser.add_argument('--backbone-mode',
+                        choices=('exclude_bk_bk', 'exclude_all', 'include_all'),
+                        default='exclude_bk_bk',
+                        help='Backbone filtering (default: exclude_bk_bk)')
+    parser.add_argument('--start', metavar='RESIDUE',
+                        help='Optional directed-path start residue')
+    parser.add_argument('--end', metavar='RESIDUE',
+                        help='Optional directed-path end residue')
+    parser.add_argument('--unrestricted', action='store_true',
+                        help='Find directed source-to-sink paths without endpoint filters')
+    parser.add_argument('--no-pymol', action='store_true',
+                        help='Do not generate PyMOL scripts or sessions')
+    parser.add_argument('--grotthuss-only', '--grotthus', action='store_true',
+                        dest='grotthuss_only',
+                        help='Keep only short-list Grotthuss residues '
+                            '(ASP,GLU,SER,THR,CYS,TYR,HIS,LYS), water, and all '
+                            'nonstandard ligands/cofactors; default: off')
+    parser.add_argument('--confs', action='store_true',
+                        help='Build networks at the conformer level instead of residue level '
+                            '(only effective with raw MCCE hb_states input)')
+    parser.add_argument('--any', action='store_true',
+                        help='With -resi_list, keep paths containing at least one '
+                            'listed residue instead of requiring all of them')
+    parser.add_argument('-cpus', type=int, default=4,
+                        metavar='N',
+                        help='Number of parallel worker processes (default: 4)')
+    parser.add_argument('-A', type=float, default=1e13,
+                        help='Arrhenius pre-exponential factor in /sec (default: 1e13)')
+    return parser
 
 
-def is_grotthuss_node(name):
-    resname = name[:3].upper()
-    return resname in GROTTHUSS_RESIDUES or resname not in STANDARD_AMINO_ACIDS
+def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace):
+    if not (args.resi_list or args.resi_start_stop or args.start or args.end or args.unrestricted):
+        parser.error('select -resi_list, -resi_start_stop, --start/--end, or --unrestricted')
+
+    input_stem = Path(args.input_csv).stem
+    if input_stem.startswith("hb_states_pairs"):
+        parser.error("WRONG INPUT CSV: The input csv must be that of the hb microstates, not the residue-level aggregated one.")
+
+    if not input_stem.startswith("hb_states_"):
+        parser.error("WRONG INPUT CSV: Expecting the csv of the hb microstates with name starting with 'hb_states_'")
+
+    for flag, path in (('-resi_list', args.resi_list),
+                       ('-resi_start_stop', args.resi_start_stop)):
+        if path and not Path(path).exists():
+            parser.error(f'{flag}: residue file not found: {path}')
+
+    args.net_length[0] = int(args.net_length[0])
+    args.net_length[1] = None if args.net_length[1].upper() == 'N' else int(args.net_length[1])
+
+    return
 
 
-def is_backbone(name):
-    stripped = RE_CONFORMER_NUM.sub('', name)
-    return len(stripped) >= 5 and stripped[3:5] == 'BK'
+def is_grotthuss_node(confid: str) -> bool:
+    return confid[:3] in GROTTHUSS_RESIDUES or confid[:3] not in STANDARD_AMINO_ACIDS
 
 
-def normalize_residue(name):
-    name = RE_CONFORMER_NUM.sub('', name)
+def is_backbone(confid: str) -> bool:
+    return confid[3:5] == "BK"
+
+
+def normalize_residue(confid: str) -> str:
+    name = RE_CONFORMER_NUM.sub('', confid)
     m = RE_RESIDUE_CORE.search(name)
     return m.group(1) + m.group(2) if m else name
 
@@ -163,8 +180,10 @@ def keep_backbone_pair(a, b, mode):
     return True
 
 
-def normalize_state(state_id, backbone_mode='exclude_bk_bk', keep_confs=False,
-                    grotthuss_only=False):
+def normalize_state(state_id: str,
+                    backbone_mode: str='exclude_bk_bk',
+                    keep_confs: bool=False,
+                    grotthuss_only: bool=False) -> str:
     pairs = set()
     for m in RE_PAIRS.finditer(state_id):
         a_raw, b_raw = m.group(1).strip(), m.group(2).strip()
@@ -181,14 +200,14 @@ def normalize_state(state_id, backbone_mode='exclude_bk_bk', keep_confs=False,
     return ','.join(f'({a},{b})' for a, b in sorted(pairs))
 
 
-def parse_state_graph(state_str):
+def parse_state_graph(state_str) -> nx.DiGraph:
     G = nx.DiGraph()
     for m in RE_PAIRS.finditer(state_str):
         G.add_edge(m.group(1).strip(), m.group(2).strip())
     return G
 
 
-def read_resi_list(path):
+def read_resi_list0(path):
     residues = set()
     with open(path) as f:
         for line in f:
@@ -198,6 +217,11 @@ def read_resi_list(path):
     return residues
 
 
+def read_resi_list(path) -> set:
+    df = pd.read_csv(path, comment="#", header=None, names=["res"])
+    return set(df["res"])
+
+
 def read_resi_start_stop(path):
     entry, exit_ = set(), set()
     with open(path) as f:
@@ -205,9 +229,9 @@ def read_resi_start_stop(path):
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            parts = line.split()
-            if parts[0].upper() == 'ENTRY':
+            if line.upper().startswith('ENTRY'):
                 continue
+            parts = line.split()
             entry.add(parts[0])
             if len(parts) >= 2:
                 exit_.add(parts[1])
@@ -222,7 +246,8 @@ def format_edge_list(edges):
     return ','.join(sorted(f'({min(a,b)},{max(a,b)})' for a, b in edges))
 
 
-def parse_resi_for_pymol(name):
+def parse_resi_for_pymol(name) -> tuple[str|Any, str|Any, int] | None:
+
     stripped = RE_CONFORMER_NUM.sub('', name)
     m = RE_RESIDUE_CORE.search(stripped)
     if m:
@@ -230,31 +255,33 @@ def parse_resi_for_pymol(name):
     return None
 
 
-def try_linearize(subgraph):
-    """If subgraph is a simple path, return nodes in canonical order."""
-    nodes = list(subgraph.nodes())
-    if len(nodes) <= 1:
-        return nodes if nodes else None
-    if len(nodes) == 2:
-        return sorted(nodes)
-    degree_one = [n for n in nodes if subgraph.degree(n) == 1]
-    if len(degree_one) != 2:
-        return None
-    start = min(degree_one)
-    path = [start]
-    visited = {start}
-    current = start
-    while len(path) < len(nodes):
-        nbrs = [n for n in subgraph.neighbors(current) if n not in visited]
-        if len(nbrs) != 1:
-            return None
-        current = nbrs[0]
-        path.append(current)
-        visited.add(current)
-    return path
+# UNUSED
+# def try_linearize(subgraph):
+#     """If subgraph is a simple path, return nodes in canonical order."""
+#     nodes = list(subgraph.nodes())
+#     if len(nodes) <= 1:
+#         return nodes if nodes else None
+#     if len(nodes) == 2:
+#         return sorted(nodes)
+
+#     degree_one = [n for n in nodes if subgraph.degree(n) == 1]
+#     if len(degree_one) != 2:
+#         return None
+#     start = min(degree_one)
+#     path = [start]
+#     visited = {start}
+#     current = start
+#     while len(path) < len(nodes):
+#         nbrs = [n for n in subgraph.neighbors(current) if n not in visited]
+#         if len(nbrs) != 1:
+#             return None
+#         current = nbrs[0]
+#         path.append(current)
+#         visited.add(current)
+#     return path
 
 
-def read_hah_file(path):
+def read_hah_file(path) -> dict:
     """Read hah (H-bond atom-atom) file into a lookup keyed by (donor_conf, acceptor_conf)."""
     hah = {}
     with open(path) as f:
@@ -407,42 +434,33 @@ def print_and_write(fh, text):
     fh.write(text + '\n')
 
 
-def read_input_csv(path, backbone_mode='exclude_bk_bk', keep_confs=False,
-                   grotthuss_only=False):
-    rows = []
-    with open(path) as f:
-        header_line = ''
-        for raw_line in f:
-            raw_line = raw_line.strip()
-            if raw_line.startswith('#'):
-                continue
-            header_line = raw_line
-            break
-        fields = [h.strip() for h in header_line.split(',')]
-        is_raw = 'state_id' in fields
+def read_input_csv(states_csv: str,
+                   backbone_mode='exclude_bk_bk',
+                   keep_confs=False,
+                   grotthuss_only=False) -> Tuple[list, int]:
+    try:
+        states_df = pd.read_csv(states_csv, comment="#", usecols=["state_id", "count"])
+    except (IndexError, ValueError):
+        print("ERROR: The input csv must be that of the hb microstates, not the residue-level aggregated one.")
+        return [], 0
 
-        if is_raw:
-            level = 'conformer' if keep_confs else 'residue'
-            bk_status = backbone_mode.replace('_', ' ')
-            print(f'  Format: raw MCCE hb_states. Normalizing to {level} level ({bk_status}) ...')
-            for line in f:
-                parts = line.rsplit(',', 3)
-                count = int(parts[-2])
-                rows.append({
-                    'state_normalized': normalize_state(parts[0].strip('"'),
-                                                        backbone_mode=backbone_mode,
-                                                        keep_confs=keep_confs,
-                                                        grotthuss_only=grotthuss_only),
-                    'count': str(count),
-                })
-        else:
-            print(f'  Format: aggregated residue-level CSV')
-            if keep_confs:
-                print(f'  Note: --confs has no effect on aggregated CSV (conformer info already stripped)')
-            remaining = f.read()
-            for r in csv.DictReader([header_line + '\n'] + remaining.splitlines(True)):
-                rows.append(r)
-    return rows
+    rows = []
+    tot_ms = 0
+    print(f"  Format: {states_df.shape[0]:,} raw MCCE hb_states. Normalizing to",
+          f"{'conformer' if keep_confs else 'residue'} level ({backbone_mode.replace('_', ' ')}) ...")
+
+    for _, row in states_df.iterrows():
+        # cols: [index,] state_id, averE, count, occ
+        tot_ms += row["count"]
+        rows.append({
+            "state_normalized": normalize_state(row["state_id"].strip('"'),
+                                                backbone_mode=backbone_mode,
+                                                keep_confs=keep_confs,
+                                                grotthuss_only=grotthuss_only),
+            "count": str(row["count"]),
+        })
+
+    return rows, tot_ms
 
 
 def write_ranked_output(top_networks, pairwise_counts, state_edge_sets,
@@ -899,138 +917,150 @@ def _process_start_stop_chunk(chunk, entry_set, exit_set, net_min, net_max):
     return network_counts, dict(pairwise_counts), state_edge_sets, states_with_paths
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+def main():
+    p = cli_parser()
+    args = p.parse_args()
+    validate_args(p, args)
 
-print(f'Reading {args.input_csv} ...')
-backbone_mode = 'include_all' if args.include_bk else args.backbone_mode
-states = read_input_csv(args.input_csv, backbone_mode=backbone_mode,
-                        keep_confs=args.confs, grotthuss_only=args.grotthuss_only)
-total_microstates = sum(int(row['count']) for row in states)
-print(f'  Unique states: {len(states):,}')
-print(f'  Total microstates: {total_microstates:,}')
+    print(f'Reading {args.input_csv} ...')
+    backbone_mode = 'include_all' if args.include_bk else args.backbone_mode
+    states, total_microstates = read_input_csv(args.input_csv,
+                                backbone_mode=backbone_mode,
+                                keep_confs=args.confs,
+                                grotthuss_only=args.grotthuss_only)
+    print(f'  Unique states: {len(states):,}')
+    print(f'  Total microstates: {total_microstates:,}')
+    if not total_microstates:
+        return
 
-base_name = args.input_csv.replace('.csv', '')
-confs_tag = '_confs' if args.confs else ''
+    out_dirname = f"{Path(args.input_csv).stem}_nets{'_confs' if args.confs else ''}"
 
-if args.resi_list:
-    out_dir = Path(f'{base_name}_nets{confs_tag}_resi')
-    out_dir.mkdir(exist_ok=True)
-    print(f'  Output directory: {out_dir}')
+    if args.resi_list:
+        out_dir_resi = Path(f'{out_dirname}_resi')
+        out_dir_resi.mkdir(exist_ok=True)
+        print(f'  Output directory: {out_dir_resi!s}')
 
-    resi_set = read_resi_list(args.resi_list)
-    print(f'\n--- resi_list mode ---')
-    print(f'Residues of interest ({len(resi_set)}): {", ".join(sorted(resi_set))}')
+        resi_set = read_resi_list(args.resi_list)
+        print(f'\n--- resi_list mode ---')
+        print(f'Residues of interest ({len(resi_set)}): {", ".join(sorted(resi_set))}')
 
-    # Per-state CSV output
-    raw_csv_path = str(out_dir / 'resi_list_per_state.csv')
-    matched = 0
-    with open(raw_csv_path, 'w', newline='') as out:
-        writer = csv.writer(out)
-        writer.writerow(['state_rank', 'count', 'hb_count',
-                         'residues_matched', 'network_edges', 'network_size',
-                         'full_state'])
-        for rank, row in enumerate(states, 1):
-            state_str = row['state_normalized']
-            G = parse_state_graph(state_str)
-            for comp in nx.weakly_connected_components(G):
-                if len(comp) < args.net_length[0]:
-                    continue
-                overlap = comp & resi_set
-                if not overlap:
-                    continue
-                sub = G.subgraph(comp)
-                writer.writerow([
-                    rank, row['count'], row.get('hb_count', state_str.count('(')),
-                    ' '.join(sorted(overlap)),
-                    format_edge_list(sub.edges()), len(sub.edges()),
-                    state_str,
-                ])
-                matched += 1
+        # Per-state CSV output
+        raw_csv_path = out_dir_resi/'resi_list_per_state.csv'
+        matched = 0
+        with open(raw_csv_path, 'w', newline='') as out:
+            writer = csv.writer(out)
+            writer.writerow(['state_rank', 'count', 'hb_count',
+                            'residues_matched', 'network_edges', 'network_size',
+                            'full_state'])
+            for rank, row in enumerate(states, 1):
+                state_str = row['state_normalized']
+                G = parse_state_graph(state_str)
+                for comp in nx.weakly_connected_components(G):
+                    if len(comp) < args.net_length[0]:
+                        continue
+                    overlap = comp & resi_set
+                    if not overlap:
+                        continue
+                    sub = G.subgraph(comp)
+                    writer.writerow([
+                        rank, row['count'], row.get('hb_count', state_str.count('(')),
+                        ' '.join(sorted(overlap)),
+                        format_edge_list(sub.edges()), len(sub.edges()),
+                        state_str,
+                    ])
+                    matched += 1
 
-    print(f'Per-state matches found: {matched:,}')
-    print(f'Per-state CSV: {raw_csv_path}')
+        print(f'Per-state matches found: {matched:,}')
+        print(f'Per-state CSV: {raw_csv_path!s}')
 
-    # Scan for ranked networks — all paths containing listed residues
-    net_min, net_max = args.net_length
-    max_label = 'unlimited' if net_max is None else str(net_max)
-    print(f'\nScanning for networks containing listed residues '
-          f'({net_min} to {max_label} nodes) ...')
+        # Scan for ranked networks — all paths containing listed residues
+        net_min, net_max = args.net_length
+        max_label = 'unlimited' if net_max is None else str(net_max)
+        print(f'\nScanning for networks containing listed residues',
+                f'({net_min} to {max_label} nodes) ...')
 
-    cutoff = net_max - 1 if net_max is not None else None
-    n_workers = min(args.cpus, len(states))
-    chunks = _chunk_list(states, n_workers)
-    worker = partial(_process_resi_list_chunk, resi_set=resi_set,
-                     net_min=net_min, cutoff=cutoff, use_any=args.any)
+        cutoff = net_max - 1 if net_max is not None else None
+        n_workers = min(args.cpus, len(states))
+        chunks = _chunk_list(states, n_workers)
+        print(f'  Using {len(chunks)} worker processes ...')
+        worker = partial(_process_resi_list_chunk,
+                        resi_set=resi_set,
+                        net_min=net_min,
+                        cutoff=cutoff,
+                        use_any=args.any)
 
-    print(f'  Using {len(chunks)} worker processes ...')
-    with multiprocessing.Pool(len(chunks)) as pool:
-        results = pool.map(worker, chunks)
+        with multiprocessing.Pool(len(chunks)) as pool:
+            results = pool.map(worker, chunks)
 
-    network_counts, pairwise_counts, state_edge_sets, states_with_matches = \
-        _merge_results(results)
+        (network_counts, pairwise_counts,
+        state_edge_sets, states_with_matches) = _merge_results(results)
 
-    print(f'  States with at least one path: {states_with_matches:,}')
-    print(f'  Unique networks found: {len(network_counts):,}')
+        print(f'  States with at least one path: {states_with_matches:,}')
+        print(f'  Unique networks found: {len(network_counts):,}')
+        if network_counts:
+            top_networks = network_counts.most_common(args.topnets)
+            header_lines = [
+                f'Total microstates: {total_microstates:,}',
+                f'Total unique states: {len(states):,}',
+                f'States with at least one path: {states_with_matches:,}',
+                f'Unique networks found: {len(network_counts):,}',
+                f'Arrhenius pre-exponential factor A = {args.A:.2e} /sec',
+                f'Network path length: {net_min} to {max_label} nodes',
+            ]
+            write_ranked_output(top_networks, pairwise_counts, state_edge_sets,
+                                total_microstates, out_dir_resi, 'resi_list',
+                                header_lines, args)
 
-    top_networks = network_counts.most_common(args.topnets)
-    header_lines = [
-        f'Total microstates: {total_microstates:,}',
-        f'Total unique states: {len(states):,}',
-        f'States with at least one path: {states_with_matches:,}',
-        f'Unique networks found: {len(network_counts):,}',
-        f'Arrhenius pre-exponential factor A = {args.A:.2e} /sec',
-        f'Network path length: {net_min} to {max_label} nodes',
-    ]
-    write_ranked_output(top_networks, pairwise_counts, state_edge_sets,
-                        total_microstates, out_dir, 'resi_list',
-                        header_lines, args)
+    if args.resi_start_stop or args.start or args.end or args.unrestricted:
+        out_dir = Path(out_dirname)
+        out_dir.mkdir(exist_ok=True)
+        print(f'  Output directory: {out_dir!s}')
 
-if args.resi_start_stop or args.start or args.end or args.unrestricted:
-    out_dir = Path(f'{base_name}_nets{confs_tag}')
-    out_dir.mkdir(exist_ok=True)
-    print(f'  Output directory: {out_dir}')
+        if args.resi_start_stop:
+            entry_set, exit_set = read_resi_start_stop(args.resi_start_stop)
+        else:
+            entry_set = {normalize_residue(args.start)} if args.start else set()
+            exit_set = {normalize_residue(args.end)} if args.end else set()
+        print(f'\n--- resi_start_stop mode ---')
+        print(f'Entry residues ({len(entry_set)}): {", ".join(sorted(entry_set)) or "Any source"}')
+        print(f'Exit residues  ({len(exit_set)}): {", ".join(sorted(exit_set)) or "Any sink"}')
 
-    if args.resi_start_stop:
-        entry_set, exit_set = read_resi_start_stop(args.resi_start_stop)
-    else:
-        entry_set = {normalize_residue(args.start)} if args.start else set()
-        exit_set = {normalize_residue(args.end)} if args.end else set()
-    print(f'\n--- resi_start_stop mode ---')
-    print(f'Entry residues ({len(entry_set)}): {", ".join(sorted(entry_set)) or "Any source"}')
-    print(f'Exit residues  ({len(exit_set)}): {", ".join(sorted(exit_set)) or "Any sink"}')
+        net_min, net_max = args.net_length
+        max_label = 'unlimited' if net_max is None else str(net_max)
+        print(f'Network path length: {net_min} to {max_label} nodes')
 
-    net_min, net_max = args.net_length
-    max_label = 'unlimited' if net_max is None else str(net_max)
-    print(f'Network path length: {net_min} to {max_label} nodes')
+        print(f'Scanning {len(states):,} states for entry->exit networks ...')
 
-    print(f'Scanning {len(states):,} states for entry->exit networks ...')
+        n_workers = min(args.cpus, len(states))
+        chunks = _chunk_list(states, n_workers)
+        worker = partial(_process_start_stop_chunk, entry_set=entry_set,
+                        exit_set=exit_set, net_min=net_min, net_max=net_max)
 
-    n_workers = min(args.cpus, len(states))
-    chunks = _chunk_list(states, n_workers)
-    worker = partial(_process_start_stop_chunk, entry_set=entry_set,
-                     exit_set=exit_set, net_min=net_min, net_max=net_max)
+        print(f'  Using {len(chunks)} worker processes ...')
+        with multiprocessing.Pool(len(chunks)) as pool:
+            results = pool.map(worker, chunks)
 
-    print(f'  Using {len(chunks)} worker processes ...')
-    with multiprocessing.Pool(len(chunks)) as pool:
-        results = pool.map(worker, chunks)
+        network_counts, pairwise_counts, state_edge_sets, states_with_paths = \
+            _merge_results(results)
 
-    network_counts, pairwise_counts, state_edge_sets, states_with_paths = \
-        _merge_results(results)
+        print(f'  States with at least one path: {states_with_paths:,}')
+        print(f'  Unique networks found: {len(network_counts):,}')
+        if network_counts:
+            top_networks = network_counts.most_common(args.topnets)
+            header_lines = [
+                f'Total microstates: {total_microstates:,}',
+                f'Total unique states: {len(states):,}',
+                f'States with entry->exit paths: {states_with_paths:,}',
+                f'Unique networks found: {len(network_counts):,}',
+                f'Arrhenius pre-exponential factor A = {args.A:.2e} /sec',
+                f'Network path length: {net_min} to {max_label} nodes',
+            ]
+            write_ranked_output(top_networks, pairwise_counts, state_edge_sets,
+                                total_microstates, out_dir, 'start_stop',
+                                header_lines, args)
 
-    print(f'  States with at least one path: {states_with_paths:,}')
-    print(f'  Unique networks found: {len(network_counts):,}')
+    return
 
-    top_networks = network_counts.most_common(args.topnets)
-    header_lines = [
-        f'Total microstates: {total_microstates:,}',
-        f'Total unique states: {len(states):,}',
-        f'States with entry->exit paths: {states_with_paths:,}',
-        f'Unique networks found: {len(network_counts):,}',
-        f'Arrhenius pre-exponential factor A = {args.A:.2e} /sec',
-        f'Network path length: {net_min} to {max_label} nodes',
-    ]
-    write_ranked_output(top_networks, pairwise_counts, state_edge_sets,
-                        total_microstates, out_dir, 'start_stop',
-                        header_lines, args)
+
+if __name__ == '__main__':
+    main()
