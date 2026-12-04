@@ -19,6 +19,9 @@ from statistics import mean
 from typing import Dict, List, Tuple
 
 log = logging.getLogger(__name__)
+SUMMARY_FILENAME = 'folding_energies.csv'
+REPORT_FILENAME = '{run}_folded_vs_unfolded.txt'
+LOG_FILENAME = 'analyze_mcce4_folding-energy.log'
 
 
 def parse_pka_value(pka_str: str) -> float:
@@ -200,10 +203,20 @@ def write_comparison_file(mutation: str, comparison_data: List[Dict],
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Compare folded and unfolded MCCE runs')
-    parser.add_argument('--folded_dir', default='.')
-    parser.add_argument('--unfolded_dir', default='unfolded')
-    parser.add_argument('--output_dir', default='energies_pKashift')
+    parser = argparse.ArgumentParser(
+        description='Compare folded and unfolded MCCE runs.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(f'Default output filenames:\n'
+                f'  {SUMMARY_FILENAME}           Energy summary for all matched runs\n'
+                f'  {REPORT_FILENAME}   One comparison report per run\n'
+                f'  {LOG_FILENAME}   Analysis log'),
+    )
+    parser.add_argument('--folded_dir', default='.',
+                        help='Directory containing folded runs (default: %(default)s)')
+    parser.add_argument('--unfolded_dir', default='unfolded',
+                        help='Directory containing <run>_unfolded runs (default: %(default)s)')
+    parser.add_argument('--output_dir', default='energies_pKashift',
+                        help='Directory for the summary, reports, and log (default: %(default)s)')
     args = parser.parse_args()
 
     for directory in (args.folded_dir, args.unfolded_dir):
@@ -216,8 +229,7 @@ def main():
         format='%(message)s',
         handlers=[
             logging.StreamHandler(sys.stdout),
-            logging.FileHandler(os.path.join(args.output_dir, 'analyze_mcce4_folding-energy.log'),
-                                mode='w'),
+            logging.FileHandler(os.path.join(args.output_dir, LOG_FILENAME), mode='w'),
         ],
     )
 
@@ -226,7 +238,7 @@ def main():
         log.error("No matching folded and unfolded runs with pK.out were found.")
         return 1
 
-    summary_path = os.path.join(args.output_dir, 'folding_energies.csv')
+    summary_path = os.path.join(args.output_dir, SUMMARY_FILENAME)
     with open(summary_path, 'w', newline='') as summary:
         writer = csv.writer(summary)
         writer.writerow(['run', 'matched_residues', 'dG_folded_kcal_mol',
@@ -239,7 +251,7 @@ def main():
                 continue
 
             energies = calculate_free_energies(comparison)
-            report_path = os.path.join(args.output_dir, f"{name}_folded_vs_unfolded.txt")
+            report_path = os.path.join(args.output_dir, REPORT_FILENAME.format(run=name))
             write_comparison_file(name, comparison, energies, report_path,
                                   unfolded_name=os.path.basename(unfolded_path))
             writer.writerow([name, len(comparison), f"{energies['g_folded']:.3f}",
